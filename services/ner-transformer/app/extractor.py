@@ -188,14 +188,13 @@ class BaseTransformerExtractor:
             - ``text``: Extracted text span from source
             - ``start``: Character offset start position
             - ``end``: Character offset end position
-            - ``score``: Confidence score (None for transformer models)
-            - ``code``: Normalized code (None, populated by normalizer)
+            - ``code``: Normalized value (None initially, populated by pipeline)
 
         Example:
             >>> extractor = BaseTransformerExtractor("NicolasUnivalle/beto-vm-ner-full")
             >>> entities = extractor.predict("FiO2 60%, PEEP 8 cmH2O")
             >>> entities[0]
-            {'type': 'FIO2', 'text': '60%', 'start': 5, 'end': 8, 'score': None, 'code': None}
+            {'type': 'FIO2', 'text': '60%', 'start': 5, 'end': 8, 'code': None}
         """
         if not text:
             return []
@@ -296,7 +295,6 @@ class BaseTransformerExtractor:
                         "text": text[s:e],
                         "start": s,
                         "end": e,
-                        "score": None,  # Transformer models don't provide per-entity scores
                         "code": None,
                     }
                 )

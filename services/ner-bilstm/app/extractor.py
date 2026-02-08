@@ -19,7 +19,7 @@ Model Architecture:
 
     - Word embedding layer (vocabulary from training corpus)
     - Bidirectional LSTM layers for sequence encoding
-    - Dense layer with softmax for BIO tag prediction
+    - CRF layer for Viterbi-decoded BIO tag sequences
     - Post-processing for BIO to entity span conversion
 
 BIO Tagging Scheme:
@@ -43,15 +43,21 @@ Model Files:
     - ``config.json``: Model configuration (max_len, pad_id)
 
 Usage:
-    >>> from app.models.lstm import LSTMExtractor
+    >>> from app.extractor import LSTMExtractor
     >>> extractor = LSTMExtractor()
     >>> entities = extractor.predict("Paciente con FiO2 60%, PEEP 8 cmH2O")
     >>> print(entities)
-    [{"type": "FIO2", "text": "60%", "start": 18, "end": 21, "score": 0.95}]
+    [{"type": "FIO2", "text": "FiO2 60%", "start": 13, "end": 21}]
 
 Configuration:
     The model directory can be specified via constructor or defaults to:
-    ``app/models/utils/lstm_model_vmi/``
+    ``/app/models/model/`` (container) or
+    ``services/ner-bilstm/models/model/`` (local development).
+
+Note:
+    Token encoding preserves original casing. The vocabulary contains
+    case-sensitive clinical abbreviations (e.g., "FiO2", "PaCO2", "PEEP")
+    that must not be lowercased during lookup.
 
 See Also:
     - :mod:`app.services.pipeline` for extraction orchestration
@@ -71,7 +77,22 @@ from typing import Dict, Iterable, List, Sequence, Tuple
 import numpy as np
 import tensorflow as tf
 
-from app.schemas import Entity
+try:
+    from tensorflow_addons.text import CRF
+    TFA_AVAILABLE = True
+except ImportError:
+    TFA_AVAILABLE = False
+    CRF = None
+
+try:
+    from mwrapper import ModelWithCRFLoss, ModelWithCRFLossDSCLoss
+    MWRAPPER_AVAILABLE = True
+except ImportError:
+    MWRAPPER_AVAILABLE = False
+    ModelWithCRFLoss = None
+    ModelWithCRFLossDSCLoss = None
+
+from shared.schemas import Entity
 
 # Logger configuration
 logger = logging.getLogger(__name__)
@@ -124,7 +145,7 @@ class LSTMExtractor:
     1. Text tokenization with character offset tracking
     2. Token encoding to vocabulary IDs
     3. Model inference for tag probabilities
-    4. BIO decoding to entity spans with confidence scores
+    4. BIO decoding to entity spans
 
     Attributes:
         model_dir: Path to the model directory containing weights and config.
@@ -140,9 +161,9 @@ class LSTMExtractor:
         >>> extractor = LSTMExtractor()
         >>> entities = extractor.predict("PEEP 8 cmH2O, FiO2 60%")
         >>> for e in entities:
-        ...     print(f"{e['type']}: {e['text']} ({e['score']:.2f})")
-        PEEP: 8 cmH2O (0.92)
-        FIO2: 60% (0.89)
+        ...     print(f"{e['type']}: {e['text']}")
+        PEEP: 8 cmH2O
+        FIO2: 60%
 
     Note:
         The model is loaded on instantiation. For lazy loading, use
@@ -159,7 +180,7 @@ class LSTMExtractor:
 
         Args:
             model_dir: Path to model directory. If None, uses the default
-                path at ``app/models/utils/lstm_model_vmi/``.
+                path at ``services/ner-bilstm/models/model/``.
 
         Raises:
             FileNotFoundError: If the model directory does not exist.
@@ -171,12 +192,12 @@ class LSTMExtractor:
         base_dir = Path(__file__).resolve().parent
 
         # Support both container and local development paths
-        HARD_PATH = Path("/app/app/models/utils/lstm_model_vmi")
+        HARD_PATH = Path("/app/models/model")
 
         default_dir = (
             HARD_PATH
             if HARD_PATH.exists()
-            else (base_dir / "models" / "utils" / "lstm_model_vmi")
+            else (base_dir.parent / "models" / "model")
         )
         resolved = Path(model_dir or default_dir).expanduser().resolve()
         if not resolved.exists():
@@ -201,32 +222,38 @@ class LSTMExtractor:
             self.word2idx.get("<UNK>", self.word2idx.get("[UNK]", 1))
         )
 
+        # Prepare custom_objects for CRF model loading
+        custom_objects = {}
+        if TFA_AVAILABLE and CRF is not None:
+            custom_objects['CRF'] = CRF
+        if MWRAPPER_AVAILABLE:
+            if ModelWithCRFLoss is not None:
+                custom_objects['ModelWithCRFLoss'] = ModelWithCRFLoss
+            if ModelWithCRFLossDSCLoss is not None:
+                custom_objects['ModelWithCRFLossDSCLoss'] = ModelWithCRFLossDSCLoss
+
         # Load model (Keras native or SavedModel format)
+        # Note: Use tf.keras.models.load_model for both formats to support custom_objects (CRF)
         keras_path = self.model_dir / "model.keras"
+        sm_path = self.model_dir / "saved_model"
+
         if keras_path.exists():
-            self.model = tf.keras.models.load_model(
-                keras_path.as_posix(), compile=False
-            )
-            self._is_keras = True
-            logger.info("Keras model loaded from %s", keras_path)
+            model_path = keras_path.as_posix()
+            logger.info("Loading Keras model from %s (CRF support: %s)",
+                       keras_path, TFA_AVAILABLE)
+        elif sm_path.exists():
+            model_path = sm_path.as_posix()
+            logger.info("Loading SavedModel from %s (CRF support: %s)",
+                       sm_path, TFA_AVAILABLE)
         else:
-            sm_path = self.model_dir / "saved_model"
-            self.model = tf.saved_model.load(sm_path.as_posix())
-            self._is_keras = False
-            logger.info("SavedModel loaded from %s", sm_path)
+            raise FileNotFoundError(f"No model found at {keras_path} or {sm_path}")
 
-    @staticmethod
-    def _lower(text: str) -> str:
-        """
-        Convert text to lowercase for vocabulary lookup.
-
-        Args:
-            text: Input text string.
-
-        Returns:
-            Lowercase version of the input.
-        """
-        return text.lower()
+        self.model = tf.keras.models.load_model(
+            model_path,
+            compile=False,
+            custom_objects=custom_objects if custom_objects else None
+        )
+        self._is_keras = True
 
     def _tokenize(self, text: str) -> Tuple[List[str], List[Tuple[int, int]]]:
         """
@@ -269,34 +296,40 @@ class LSTMExtractor:
 
         Note:
             Out-of-vocabulary tokens are mapped to the UNK token ID.
+            Tokens are looked up in their original casing (case-sensitive).
         """
-        ids = [self.word2idx.get(self._lower(t), self.unk_id) for t in tokens]
+        ids = [self.word2idx.get(t, self.unk_id) for t in tokens]
         if len(ids) < self.max_len:
             ids = ids + [self.pad_id] * (self.max_len - len(ids))
         else:
             ids = ids[: self.max_len]
         return np.asarray([ids], dtype=np.int32)
 
-    def _predict_proba(self, X: np.ndarray) -> np.ndarray:
+    def _predict_proba(self, X: np.ndarray) -> Tuple[np.ndarray, bool]:
         """
-        Compute tag probabilities for encoded input.
+        Compute tag probabilities or decoded IDs for encoded input.
 
-        Runs model inference to get probability distributions over
-        BIO tags for each token position.
+        Runs model inference. For regular BiLSTM models, returns probability
+        distributions. For CRF models, returns already-decoded tag IDs.
 
         Args:
             X: Encoded input array of shape (1, max_len).
 
         Returns:
-            Probability array of shape (max_len, num_tags).
+            Tuple of (output, is_crf) where:
+            - output: Either probabilities (max_len, num_tags) or decoded IDs (max_len,)
+            - is_crf: Boolean indicating if model has CRF layer
         """
         if isinstance(self.model, tf.keras.Model):
-            probs = self.model.predict(X, verbose=0)[0]
+            output = self.model.predict(X, verbose=0)[0]
         else:
             fn = self.model.signatures.get("serve")
             out = fn(tf.convert_to_tensor(X))
-            probs = out["outputs"].numpy()[0]
-        return probs
+            output = out["outputs"].numpy()[0]
+
+        # Detect CRF model: output shape is (max_len,) instead of (max_len, num_tags)
+        is_crf = len(output.shape) == 1
+        return output, is_crf
 
     def _bio_decode(
         self,
@@ -309,22 +342,21 @@ class LSTMExtractor:
         Convert BIO tag sequence to entity spans.
 
         Implements BIO decoding logic to merge consecutive B-/I- tags
-        into entity spans with aggregated confidence scores.
+        into entity spans.
 
         Args:
             tags: Sequence of predicted BIO tags.
             tokens: Original token strings.
             spans: Character offset spans for each token.
-            probs: Tag probability matrix for confidence scoring.
+            probs: Tag probability matrix (unused, kept for compatibility).
 
         Returns:
-            List of Entity objects with type, text, span, and score.
+            List of Entity objects with type, text, and span offsets.
 
         Algorithm:
             1. Scan for B-{TYPE} tags to start new entities
             2. Extend with consecutive I-{TYPE} tags
-            3. Compute mean probability as confidence score
-            4. Reconstruct text from token spans
+            3. Reconstruct text from token spans
         """
         ents: List[Entity] = []
         i = 0
@@ -343,19 +375,9 @@ class LSTMExtractor:
             end_char = spans[min(j0 - 1, T - 1)][1]
             text_str = _join_tokens(tokens[i0:j0])
 
-            # Compute mean probability across entity tokens
-            scores: List[float] = []
-            for k in range(i0, j0):
-                tag_name = f"I-{ent_type}" if k > i0 else f"B-{ent_type}"
-                tag_id = self.tag2idx.get(tag_name)
-                if tag_id is not None:
-                    scores.append(float(probs[k, tag_id]))
-            score = float(np.mean(scores)) if scores else 0.0
-
             return Entity(
                 type=ent_type,
                 text=text_str,
-                score=score,
                 start=int(start_char),
                 end=int(end_char),
             )
@@ -392,6 +414,9 @@ class LSTMExtractor:
         Main entry point for entity extraction. Processes the input text
         through tokenization, encoding, inference, and BIO decoding.
 
+        Supports both regular BiLSTM models (with logits) and BiLSTM-CRF
+        models (with Viterbi-decoded output).
+
         Args:
             text: Clinical note text to process.
 
@@ -402,23 +427,37 @@ class LSTMExtractor:
             - ``text``: Extracted text span
             - ``start``: Character offset start position
             - ``end``: Character offset end position
-            - ``score``: Confidence score (0.0 to 1.0)
 
         Example:
             >>> extractor = LSTMExtractor()
             >>> entities = extractor.predict("FiO2 60%, PEEP 8")
             >>> entities[0]
-            {'type': 'FIO2', 'text': '60%', 'start': 5, 'end': 8, 'score': 0.91}
+            {'type': 'FIO2', 'text': 'FiO2 60%', 'start': 0, 'end': 8}
         """
         tokens, spans = self._tokenize(text)
         X = self._encode(tokens)
 
-        probs = self._predict_proba(X)
+        output, is_crf = self._predict_proba(X)
         real_T = min(len(tokens), self.max_len)
-        probs = probs[:real_T, :]
 
-        pred_ids = probs.argmax(axis=-1).astype(int).tolist()
-        pred_tags = [self.idx2tag.get(i, "O") for i in pred_ids]
+        if is_crf:
+            # CRF output: already decoded tag IDs (shape: max_len)
+            output = output[:real_T]
+            pred_ids = output.astype(int).tolist()
+            pred_tags = [self.idx2tag.get(i, "O") for i in pred_ids]
+
+            # Create dummy probability matrix for confidence scoring
+            # CRF gives best path, so we use 1.0 for selected tags
+            num_tags = len(self.tag2idx)
+            probs = np.zeros((real_T, num_tags), dtype=np.float32)
+            for i, tag_id in enumerate(pred_ids):
+                if 0 <= tag_id < num_tags:
+                    probs[i, tag_id] = 1.0
+        else:
+            # Regular BiLSTM: logits/probabilities (shape: max_len, num_tags)
+            probs = output[:real_T, :]
+            pred_ids = probs.argmax(axis=-1).astype(int).tolist()
+            pred_tags = [self.idx2tag.get(i, "O") for i in pred_ids]
 
         entities = self._bio_decode(pred_tags, tokens[:real_T], spans[:real_T], probs)
 

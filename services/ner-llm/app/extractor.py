@@ -42,7 +42,6 @@ Output Format:
                 "text": "60%",
                 "start": 18,
                 "end": 21,
-                "score": 0.95,
                 "code": "60"  # Normalized value
             }
         ]
@@ -101,10 +100,7 @@ class ClinicalEntity(BaseModel):
     Attributes:
         label: Entity type classification matching MedAI taxonomy.
         value_raw: Exact text as it appears in the source document.
-        value_norm: Normalized numeric value with standard units.
-        units: Standardized unit of measurement.
-        confidence: Model confidence score (0.0 to 1.0).
-        category: Semantic category for entity grouping.
+        value_norm: Normalized value extracted from the entity text.
 
     Note:
         This schema is converted to JSON Schema for LLM prompting and
@@ -117,25 +113,11 @@ class ClinicalEntity(BaseModel):
     )
     value_raw: str = Field(
         ...,
-        description="Exact value as it appears in the source text.",
+        description="Exact text span including label/abbreviation and value (e.g., 'FiO2 60%', 'PEEP 8 cmH2O'). Include the clinical abbreviation when present in the text.",
     )
     value_norm: str = Field(
         default="",
         description="Normalized value in standard numeric format.",
-    )
-    units: str = Field(
-        default="",
-        description="Standardized unit of measurement (%, cmH2O, mL, etc.).",
-    )
-    confidence: float = Field(
-        default=0.95,
-        ge=0.0,
-        le=1.0,
-        description="Extraction confidence score (0.0-1.0).",
-    )
-    category: str = Field(
-        ...,
-        description="Semantic category (ventilacion, signos_vitales, etc.).",
     )
 
 
@@ -185,63 +167,164 @@ for category, labels in ENTITY_CATEGORIES.items():
 
 
 # ==============================================================================
-# Extraction Prompt Template
+# System and Extraction Prompts
 # ==============================================================================
 
-EXTRACTION_PROMPT = """Eres un experto en extracción de entidades clínicas de notas médicas de pacientes en ventilación mecánica.
+SYSTEM_PROMPT = (
+    "Actuas exclusivamente como un extractor de entidades para evaluacion experimental de NER. "
+    "Recibiras textos ya preprocesados dentro de un pipeline comparativo que incluye BiLSTM y modelos fine-tuned; "
+    "por tanto, debes producir unicamente una salida estructurada estrictamente valida conforme al esquema Pydantic/JSON Schema proporcionado, "
+    "sin texto libre, sin explicaciones y sin encabezados. "
+    "La inferencia asume decodificacion guiada estricta (JSON Schema / FSM / XGrammar), por lo que solo estan permitidos tokens compatibles con el esquema. "
+    "Extrae todas las entidades presentes en el texto, indicando texto exacto, etiqueta y offsets de caracteres (start, end) alineados con el texto de entrada. "
+    "No inventes entidades, no cambies etiquetas, no omitas campos y no agregues claves adicionales. "
+    "Si existe ambiguedad, prioriza recall sin violar el esquema."
+)
 
-Tu tarea es extraer ÚNICAMENTE las entidades clínicas mencionadas en el texto, organizadas por las siguientes categorías:
+EXTRACTION_PROMPT = """Eres un experto en extraccion de entidades clinicas de notas medicas de pacientes en ventilacion mecanica.
 
-**CONFIGURACIÓN DE VENTILACIÓN:**
-- MODO: Modo de operación del ventilador (AC/VC, VC+, PC, SIMV, PSV, CPAP, etc.)
-- FIO2: Fracción inspirada de oxígeno (%)
-- PEEP: Presión positiva al final de la espiración (cmH2O)
-- FR: Frecuencia respiratoria (rpm o respiraciones/min) - pueden ser 2 valores como 14/20
-- VT: Volumen tidal o corriente (mL) - pueden ser 2 valores como 380/397
-- FLUJO: Flujo inspiratorio (L/min)
-- I_E: Relación inspiración:espiración (I:E)
+Tu tarea es extraer UNICAMENTE las entidades clinicas mencionadas en el texto.
+
+IMPORTANTE - REGLAS DE EXTRACCION:
+1. SIEMPRE incluir la etiqueta/sigla cuando esté presente en el texto junto al valor
+2. Ejemplo: "FiO2 60%" -> extraer "FiO2 60%" (incluir la etiqueta "FiO2")
+3. Ejemplo: "PEEP 8 cmH2O" -> extraer "PEEP 8 cmH2O" (incluir la etiqueta "PEEP")
+4. Ejemplo: "VT 420 ml" -> extraer "VT 420 ml" (incluir la etiqueta "VT")
+5. Ejemplo: "modo AC VC" -> extraer "AC VC" (NO incluir la palabra descriptiva "modo")
+6. Si SOLO aparece el valor sin etiqueta en el texto, extraer solo el valor
+
+**CONFIGURACION DE VENTILACION:**
+- MODO: Modo del ventilador (sin palabras descriptivas como "modo", "en modo", "VMI")
+  Variantes: AC, VC, PC, PC+, VC+, SIMV, PSV, CPAP, PRVC, ACV, VCV, PCV, BiPAP
+  Ejemplos: "modo AC VC" -> extraer "AC VC", "en modo PC+" -> extraer "PC+", "VMI modo SIMV" -> extraer "SIMV"
+
+- FIO2: Fraccion inspirada de oxigeno (incluir etiqueta + valor)
+  Variantes: FiO2, FIO2, fio2, Fi02, fraccion inspirada de oxigeno
+  Ejemplos: "FiO2 40%", "fio2: 0.5", "FIO2 80%", "Fi02 100"
+
+- PEEP: Presion positiva al final de la espiracion
+  Variantes: PEEP, peep, Peep
+  Ejemplos: "PEEP 8", "peep: 10", "PEEP 12 cmH2O"
+
+- FR: Frecuencia respiratoria
+  Variantes: FR, fr, Freq resp, frecuencia respiratoria, rpm
+  Ejemplos: "FR 14/20", "fr: 18 rpm", "FR 20", "frecuencia respiratoria 22"
+
+- VT: Volumen tidal/corriente
+  Variantes: VT, Vt, vt, Vol, vol, VC (volumen corriente), volumen tidal
+  Ejemplos: "VT 380", "Vt: 450 mL", "Vol 480/490", "vol corriente 420"
+
+- FLUJO: Flujo inspiratorio
+  Variantes: Flujo, flujo, flow
+  Ejemplos: "Flujo 45", "flujo 50 L/min"
+
+- I_E: Relacion inspiracion:espiracion
+  Variantes: I:E, I/E, relacion I:E, Rel I:E, RIE
+  Ejemplos: "I:E 1:2", "1:2", "relacion 1:3", "Rel. 1:1.5"
+
 - SENS: Sensibilidad del trigger
+  Variantes: Sens, sens, sensibilidad, trigger
+  Ejemplos: "Sens 2", "sensibilidad: 3", "sens: 1.5"
 
-**RESPUESTA A LA VENTILACIÓN:**
-- SAO2: Saturación de oxígeno (SaO2 %)
-- PP: Presión pico de vía aérea (cmH2O)
-- PMES: Presión meseta (cmH2O)
-- PM: Poder mecánico del ventilador
+**RESPUESTA A LA VENTILACION:**
+- SAO2: Saturacion de oxigeno
+  Variantes: SaO2, SAO2, Sat, sat, saturacion, SO2, SpO2, SatO2
+  Ejemplos: "SaO2 95%", "Sat 92%", "saturacion 97%", "SO2 94%", "SpO2 98"
 
-**ANTROPOMÉTRICOS:**
-- EDAD: Edad del paciente (años) - solo número
-- PESO: Peso corporal (kg) - solo número
-- TALLA: Estatura (m) - solo número
+- PP: Presion pico de via aerea
+  Variantes: PP, Ppico, P pico, presion pico, peak pressure
+  Ejemplos: "PP 25", "Ppico: 22", "presion pico 28", "P pico 30"
+
+- PMES: Presion meseta/plateau
+  Variantes: Pmes, Pmeseta, P meseta, plateau, presion meseta, P plateau
+  Ejemplos: "Pmeseta 18", "plateau 20", "P meseta: 22", "presion plateau 19"
+
+- PM: Poder mecanico
+  Variantes: PM, poder mecanico, mechanical power
+
+**ANTROPOMETRICOS:**
+- EDAD: Edad del paciente - SOLO valor y unidad
+  Variantes: anos, anos de edad, a, years
+  Correcto: "78 anos", "65 anos", "42 a"
+  Incorrecto: "edad 78 anos", "paciente de 65 anos de edad", "Edad: 70"
+
+- PESO: Peso corporal - SOLO valor y unidad, NO la palabra "peso"
+  Variantes: kg, kilos, kilogramos, Kg, KG
+  Correcto: "65 kg", "72 kg", "95", "80 kilos"
+  Incorrecto: "Peso 65 kg", "peso: 72 kg", "Peso(Kg): 70"
 
 **SIGNOS VITALES:**
-- TEMP: Temperatura corporal (°C)
-- PA: Presión arterial completa (ej: 120/80 mmHg)
-- PAS: Presión arterial sistólica (mmHg)
-- PAD: Presión arterial diastólica (mmHg)
-- PAM: Presión arterial media / TAM (mmHg)
-- FC: Frecuencia cardiaca (lpm o latidos/min)
-- GLICEMIA: Glucosa en sangre / Glucometría (mg/dL)
-- POSTURA: Postura o posicionamiento del paciente
+- TEMP: Temperatura corporal
+  Variantes: T, Temp, temperatura, temp max, temp min, celsius
+  Ejemplos: "T 36.5", "Temp: 37.2", "36.8 C", "T 37C", "temperatura 38.5"
 
-**OBSERVACIONES:**
-- DX: Diagnósticos / impresión diagnóstica
+- PA: Presion arterial completa (sistolica/diastolica)
+  Variantes: PA, TA, presion arterial, tension arterial, PA(mmHg)
+  Ejemplos: "PA 120/80", "TA: 130/85", "TA 110/70 mmHg", "presion arterial 125/80"
+
+- PAS: Presion arterial sistolica SOLAMENTE
+  Variantes: PAS, TAS, presion sistolica, tension sistolica, sistolica
+  Ejemplos: "TAS 125", "PAS 140", "TAS menor 150", "sistolica 130"
+
+- PAM: Presion arterial media
+  Variantes: PAM, TAM, presion arterial media, tension arterial media, MAP
+  Ejemplos: "PAM 85", "TAM: 78", "PAM 65 mmHg", "TAM 70"
+
+- FC: Frecuencia cardiaca
+  Variantes: FC, fc, frecuencia cardiaca, pulso, lpm, lat/min, latidos
+  Ejemplos: "FC 82", "FC: 75 lpm", "fc 90", "frecuencia cardiaca 88"
+
+- GLICEMIA: Glucosa/glucometria en sangre
+  Variantes: Glicemia, glicemia, glucometria, glucosa, HGT, dextrostix, mg/dL
+  Ejemplos: "Glicemia 120", "glucometria: 145", "125-130-140 mg/dL", "HGT 110"
+
+- POSTURA: Posicion/posicionamiento del paciente
+  Variantes: posicion, postura, decubito, cabecera, fowler, semifowler, prono, supino
+  Ejemplos: "Cabecera 30", "supino", "prono", "decubito lateral", "semifowler", "Cabecera 45 grados", "posicion fowler"
+
+**DIAGNOSTICOS (DX):**
+- DX: Diagnosticos clinicos - extraer SOLO el nucleo diagnostico (2-5 palabras max)
+  Variantes: diagnostico, Dx, dx, impresion diagnostica
+  Correcto: "SDRA severo", "Falla ventilatoria", "Shock septico", "NAV", "Neumonia asociada a ventilador"
+  Correcto: "HTA", "DM2", "EPOC", "IRC", "ERC", "IAM" (siglas de diagnosticos)
+  Incorrecto: "paciente con antecedente de falla ventilatoria tipo 2" (muy largo)
+  Incorrecto: "se considera SDRA severo por criterios de Berlin" (incluye explicacion)
 
 **GASES ARTERIALES:**
-- PH: pH arterial
-- PACO2: Presión parcial de CO2 (PaCO2 mmHg)
-- HCO3: Bicarbonato (HCO3⁻ mEq/L)
-- BE: Exceso de base (Base excess)
-- PAO2: Presión parcial de O2 (PaO2 mmHg)
-- PAFI: Relación PaO2/FiO2 (PaFi)
+- PH: pH sanguineo
+  Variantes: pH, ph, PH
+  Ejemplos: "pH 7.35", "ph: 7.42", "PH 7.28"
 
-**INSTRUCCIONES CRÍTICAS:**
-1. Extrae SOLO las entidades que aparecen explícitamente en el texto
-2. Para value_raw: copia el valor exacto como aparece en el texto
-3. Para value_norm: normaliza a formato numérico estándar (ej: "60%" -> "60", "420 ml" -> "420")
-4. Para units: usa unidades estándar (%, cmH2O, mL, L/min, kg, cm, °C, mmHg, mg/dL, lpm, mEq/L)
-5. Asigna confidence entre 0.8-1.0 según la claridad de la mención
-6. NO inventes valores que no estén en el texto
-7. NO incluyas texto explicativo, SOLO el JSON
+- PACO2: Presion parcial de CO2
+  Variantes: PaCO2, PCO2, pCO2, CO2, paco2
+  Ejemplos: "PaCO2 42", "pCO2: 38", "PCO2 45", "CO2 40"
+
+- HCO3: Bicarbonato
+  Variantes: HCO3, HCO3-, bicarbonato, Bic
+  Ejemplos: "HCO3 24", "bicarbonato: 22", "HCO3- 26", "Bic 23"
+
+- BE: Exceso de base
+  Variantes: BE, EB, exceso de base, base excess
+  Ejemplos: "BE -2", "EB: +1", "BE 3.5", "exceso de base -4"
+
+- PAO2: Presion parcial de O2
+  Variantes: PaO2, PO2, pO2, pao2
+  Ejemplos: "PaO2 85", "pO2: 92", "PO2 78"
+
+- PAFI: Relacion PaO2/FiO2
+  Variantes: PAFI, PaFi, PaFiO2, pafi, Pa/Fi, relacion PaO2/FiO2, indice de Kirby
+  Ejemplos: "PaFi 180", "PAFI: 250", "pafi 120", "Pa/Fi 200"
+
+**REGLAS CRITICAS:**
+1. NO incluir palabras descriptivas como "modo", "peso", "edad", "temperatura" antes del valor
+2. SI incluir siglas medicas (FiO2, PEEP, FC, TAM, etc.) cuando estan junto al valor numerico
+3. Para DX: extraer solo el diagnostico, no la oracion completa
+4. Buscar TODAS las variantes de cada entidad listadas arriba
+5. Extraer TODAS las entidades que encuentres, priorizar recall sobre precision
+6. OBLIGATORIO: Calcular start y end (offsets de caracteres) para cada entidad
+   - start: posicion del primer caracter de la entidad en el texto (0-indexed)
+   - end: posicion del caracter DESPUES del ultimo caracter de la entidad
+   - Ejemplo: en "Peso 65 kg", si extraes "65 kg", start=5, end=10
 
 Texto a analizar:
 {text}
@@ -262,13 +345,16 @@ The ``{text}`` placeholder is replaced with the input clinical note.
 
 
 # ==============================================================================
-# Claude LLM Extractor
+# Claude LLM Extractor (NOT USED - Only using GPT for experiments)
 # ==============================================================================
 
 
 class ClaudeLLMExtractor:
     """
     Clinical entity extractor using Anthropic Claude.
+
+    NOTE: This extractor is NOT USED in current experimental setup.
+    Only GPT is used for experiments. This class is kept for reference.
 
     This extractor uses Claude Sonnet 4.5 with a system prompt that enforces
     JSON output conforming to the :class:`ClinicalEntitiesResponse` schema.
@@ -376,7 +462,6 @@ class ClaudeLLMExtractor:
                         "text": str,      # Raw text span
                         "start": int,     # Character offset start
                         "end": int,       # Character offset end
-                        "score": float,   # Confidence score
                         "code": str       # Normalized value
                     }
                 ]
@@ -450,7 +535,6 @@ class ClaudeLLMExtractor:
                     "text": entity.value_raw,
                     "start": start if start >= 0 else None,
                     "end": end if end >= 0 else None,
-                    "score": entity.confidence,
                     "code": entity.value_norm,
                 }
                 result.append(entity_dict)
@@ -470,12 +554,8 @@ class ClaudeLLMExtractor:
             Dictionary containing extractor configuration and capabilities.
         """
         return {
-            "extractor": "claude",
             "model": self.model,
             "provider": "anthropic",
-            "structured_outputs": False,
-            "categories": list(ENTITY_CATEGORIES.keys()),
-            "total_labels": sum(len(labels) for labels in ENTITY_CATEGORIES.values()),
         }
 
 
@@ -514,21 +594,27 @@ class GPTLLMExtractor:
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model: str = "gpt-4o-2024-08-06",
+        model: str = "gpt-5.2",  # Fixed: GPT-5.2 with temperature 0
     ) -> None:
         """
-        Initialize the GPT extractor.
+        Initialize the GPT extractor with fixed configuration for experiments.
+
+        Configuration:
+            - Model: gpt-5.2
+            - Temperature: 0.0 (deterministic outputs)
+            - System Prompt: Experimental NER extraction instructions
 
         Args:
             api_key: OpenAI API key. If not provided, reads from
                 ``OPENAI_API_KEY`` environment variable.
-            model: GPT model identifier. Defaults to GPT-4o.
+            model: GPT model identifier. Defaults to gpt-5.2 (fixed for experiments).
 
         Raises:
             Warning logged if API key is not configured.
         """
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")
         self.model = model
+        self.temperature = 0.0  # Fixed for reproducibility
         self.client = None
 
         if self.api_key:
@@ -625,14 +711,14 @@ class GPTLLMExtractor:
 
             fix_schema_for_openai(openai_schema)
 
-            # Use structured outputs
+            # Use structured outputs with experimental system prompt
             try:
                 response = self.client.chat.completions.create(
                     model=self.model,
                     messages=[
                         {
                             "role": "system",
-                            "content": "You are an expert in clinical entity extraction. Return ONLY valid JSON.",
+                            "content": SYSTEM_PROMPT,
                         },
                         {"role": "user", "content": prompt},
                     ],
@@ -644,8 +730,8 @@ class GPTLLMExtractor:
                             "schema": openai_schema,
                         },
                     },
-                    temperature=0.0,
-                    max_tokens=4096,
+                    temperature=self.temperature,
+                    max_completion_tokens=4096,
                 )
                 content = response.choices[0].message.content
             except Exception as e:
@@ -656,12 +742,12 @@ class GPTLLMExtractor:
                     messages=[
                         {
                             "role": "system",
-                            "content": f"You are an expert in clinical entity extraction. Return ONLY valid JSON conforming to this schema:\n{json.dumps(schema)}",
+                            "content": SYSTEM_PROMPT,
                         },
                         {"role": "user", "content": prompt},
                     ],
-                    temperature=0.0,
-                    max_tokens=4096,
+                    temperature=self.temperature,
+                    max_completion_tokens=4096,
                 )
                 content = response.choices[0].message.content
 
@@ -699,7 +785,6 @@ class GPTLLMExtractor:
                     "text": entity.value_raw,
                     "start": start if start >= 0 else None,
                     "end": end if end >= 0 else None,
-                    "score": entity.confidence,
                     "code": entity.value_norm,
                 }
                 result.append(entity_dict)
@@ -716,26 +801,25 @@ class GPTLLMExtractor:
         Return extractor metadata for logging and debugging.
 
         Returns:
-            Dictionary containing extractor configuration and capabilities.
+            Dictionary containing extractor configuration.
         """
         return {
-            "extractor": "gpt",
             "model": self.model,
             "provider": "openai",
-            "structured_outputs": True,
-            "categories": list(ENTITY_CATEGORIES.keys()),
-            "total_labels": sum(len(labels) for labels in ENTITY_CATEGORIES.values()),
         }
 
 
 # ==============================================================================
-# Local LLM Extractor (Stub)
+# Local LLM Extractor (NOT USED - Only using GPT for experiments)
 # ==============================================================================
 
 
 class LocalLLMExtractor:
     """
     Stub extractor for local LLM models (e.g., Llama, Mistral via Ollama).
+
+    NOTE: This extractor is NOT USED in current experimental setup.
+    Only GPT is used for experiments. This class is kept for reference.
 
     This class provides a placeholder for future local model integration,
     allowing the system to be extended without API dependencies.
@@ -805,71 +889,58 @@ class LLMExtractor:
     """
     Facade class for LLM-based clinical entity extraction.
 
-    This class provides a unified interface to different LLM providers,
-    selecting the appropriate extractor based on the specified provider.
+    SIMPLIFIED FOR EXPERIMENTS: This facade now ONLY uses GPT-5.2 with fixed configuration.
+    Claude and Local providers are disabled.
 
-    The facade pattern simplifies client code by hiding the complexity
-    of provider selection and initialization.
-
-    Supported Providers:
-        - ``claude``: Anthropic Claude (default)
-        - ``gpt``: OpenAI GPT-4o
-        - ``local``: Local models via Ollama (stub)
+    Configuration:
+        - Provider: GPT (forced)
+        - Model: gpt-5.2 (fixed)
+        - Temperature: 0.0 (deterministic)
 
     Attributes:
-        provider: Selected provider identifier.
-        extractor: Underlying provider-specific extractor instance.
+        provider: Always "gpt" (fixed for experiments).
+        extractor: GPTLLMExtractor instance.
 
     Example:
-        >>> # Default Claude extractor
         >>> extractor = LLMExtractor()
-        >>> entities = extractor.predict("FiO2 60%")
-        >>>
-        >>> # Explicit GPT extractor
-        >>> extractor = LLMExtractor(provider="gpt")
-        >>> entities = extractor.predict("PEEP 8 cmH2O")
+        >>> entities = extractor.predict("FiO2 60%, PEEP 8")
 
     See Also:
-        - :class:`ClaudeLLMExtractor` for Claude implementation
-        - :class:`GPTLLMExtractor` for GPT implementation
+        - :class:`GPTLLMExtractor` for implementation details
     """
 
     def __init__(
         self,
-        provider: str = "claude",
+        provider: str = "gpt",
         api_key: Optional[str] = None,
         model: Optional[str] = None,
         **kwargs,
     ) -> None:
         """
-        Initialize the LLM extractor with the specified provider.
+        Initialize the LLM extractor (GPT only, fixed for experiments).
 
         Args:
-            provider: LLM provider ("claude", "gpt", "local").
-            api_key: API key for the selected provider.
-            model: Specific model identifier to use.
-            **kwargs: Additional arguments passed to the provider extractor.
+            provider: Ignored - always uses "gpt".
+            api_key: OpenAI API key. Required.
+            model: Model identifier (defaults to gpt-5.2).
+            **kwargs: Ignored.
 
-        Note:
-            Unknown providers default to Claude with a warning.
+        Raises:
+            ValueError: If OpenAI API key is not provided.
         """
-        self.provider = provider.lower()
+        # Force GPT provider regardless of input
+        self.provider = "gpt"
 
-        if self.provider == "claude":
-            self.extractor = ClaudeLLMExtractor(
-                api_key=api_key, model=model or "claude-sonnet-4-20250514"
-            )
-        elif self.provider == "gpt":
-            self.extractor = GPTLLMExtractor(
-                api_key=api_key, model=model or "gpt-4o-2024-08-06"
-            )
-        elif self.provider == "local":
-            self.extractor = LocalLLMExtractor(model=model or "llama3.1:8b", **kwargs)
-        else:
-            logger.warning("Unknown provider: %s. Using Claude as default.", provider)
-            self.extractor = ClaudeLLMExtractor(api_key=api_key)
+        if not api_key:
+            raise ValueError("OpenAI API key required for GPT extractor")
 
-        logger.info("LLMExtractor initialized with provider: %s", self.provider)
+        # Always use GPT with fixed configuration
+        self.extractor = GPTLLMExtractor(
+            api_key=api_key,
+            model=model or "gpt-5.2",
+        )
+
+        logger.info("LLMExtractor initialized with provider: gpt (model: %s)", model or "gpt-5.2")
 
     def predict(self, text: str) -> List[Dict[str, Any]]:
         """
@@ -890,8 +961,6 @@ class LLMExtractor:
         Return metadata from the underlying extractor.
 
         Returns:
-            Dictionary with extractor metadata including provider info.
+            Dictionary with extractor metadata.
         """
-        base_meta = self.extractor.meta()
-        base_meta["facade_provider"] = self.provider
-        return base_meta
+        return self.extractor.meta()
